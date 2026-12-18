@@ -68,31 +68,22 @@ function normalizeQueryError(error: unknown): FeedbackError {
 }
 
 type SessionState = {
-    hasSession: boolean
     isPending: boolean
-    userId: string | null
-    sessionId: string | null
     authKey: string | null
 }
 
 function parseSessionState(state: unknown): SessionState {
-    if (!isRecord(state)) {
-        return { hasSession: false, isPending: false, userId: null, sessionId: null, authKey: null }
-    }
-    const isPending = state.isPending === true
-    const data = state.data
+    const isPending = isRecord(state) && state.isPending === true
+    const data = isRecord(state) ? state.data : undefined
     if (isRecord(data)) {
-        const userId = isRecord(data.user) && typeof data.user.id === 'string' ? data.user.id : null
-        const sessionId = isRecord(data.session) && typeof data.session.id === 'string' ? data.session.id : null
+        const userId = isRecord(data.user) && typeof data.user.id === 'string' ? data.user.id : ''
+        const sessionId = isRecord(data.session) && typeof data.session.id === 'string' ? data.session.id : ''
         return {
-            hasSession: true,
             isPending,
-            userId,
-            sessionId,
-            authKey: `${userId ?? ''}\0${sessionId ?? ''}`,
+            authKey: `${userId}\0${sessionId}`,
         }
     }
-    return { hasSession: false, isPending, userId: null, sessionId: null, authKey: null }
+    return { isPending, authKey: null }
 }
 
 function readAtomSnapshot(target: { get: () => unknown; value?: unknown } | undefined): unknown {
@@ -184,20 +175,15 @@ export function feedbackQueryClient<
                     const authChanged = nextAuth.authKey !== lastAuth.authKey
                     const pendingChanged =
                         authMode === 'required' &&
-                        !nextAuth.hasSession &&
-                        (lastAuth.hasSession || lastAuth.isPending !== nextAuth.isPending)
-                    if (!authChanged && !pendingChanged) return false
-                    lastAuth = nextAuth
-                    if (authMode === 'required') {
-                        if (!nextAuth.hasSession) {
-                            resetSessionScope(nextAuth.isPending)
-                            return false
-                        }
-                        resetSessionScope(true)
-                        return true
+                        nextAuth.authKey === null &&
+                        lastAuth.isPending !== nextAuth.isPending
+                    let shouldFetch = false
+                    if (authChanged || pendingChanged) {
+                        lastAuth = nextAuth
+                        shouldFetch = authMode !== 'required' || nextAuth.authKey !== null
+                        resetSessionScope(shouldFetch || nextAuth.isPending)
                     }
-                    resetSessionScope(true)
-                    return true
+                    return shouldFetch
                 }
 
                 const hasSessionError = () => {
@@ -205,12 +191,12 @@ export function feedbackQueryClient<
                     return isRecord(state) && state.error !== null && state.error !== undefined
                 }
 
-                const canFetch = () => {
-                    if (disposed || staleUnmountedSession) return false
+                const resolveSessionAccess = () => {
                     syncSessionBoundary()
-                    if (authMode === 'optional') return true
-                    return lastAuth.hasSession
+                    return authMode === 'optional' || lastAuth.authKey !== null
                 }
+
+                const canFetch = () => !staleUnmountedSession && resolveSessionAccess()
 
                 const refetch = async (): Promise<void> => {
                     if (disposed) return
@@ -236,7 +222,6 @@ export function feedbackQueryClient<
                     if (disposed) return
                     if (!canFetch()) {
                         const sess = readSessionState(sessionAtom)
-                        if (!staleUnmountedSession) lastAuth = sess
                         setState({
                             data: null,
                             error: null,
@@ -268,7 +253,6 @@ export function feedbackQueryClient<
                                     isPending: currentState.data === null,
                                     isRefetching: true,
                                     error: null,
-                                    refetch,
                                 })
                             },
                             onSuccess(ctx: { data: unknown }) {
@@ -313,7 +297,7 @@ export function feedbackQueryClient<
                 let currentState: State = {
                     data: null,
                     error: null,
-                    isPending: authMode === 'optional' || initialSession.hasSession || initialSession.isPending,
+                    isPending: authMode === 'optional' || initialSession.authKey !== null || initialSession.isPending,
                     isRefetching: false,
                     refetch,
                 }
@@ -326,7 +310,6 @@ export function feedbackQueryClient<
                 const unsubSessionSet =
                     sessionAtom && 'set' in sessionAtom && typeof sessionAtom.set === 'function'
                         ? onSet(sessionAtom as Parameters<typeof onSet>[0], ({ newValue }) => {
-                              if (disposed) return
                               const isPending = isRecord(newValue) && newValue.isPending === true
                               const isRefetching = isRecord(newValue) && newValue.isRefetching === true
                               const hasError =
@@ -352,13 +335,13 @@ export function feedbackQueryClient<
                     staleUnmountedSession = true
                     const nextAuth = readSessionState(sessionAtom)
                     lastAuth = { ...nextAuth, authKey: '\0stale\0' }
-                    resetSessionScope(authMode === 'optional' || nextAuth.hasSession || nextAuth.isPending)
+                    resetSessionScope(authMode === 'optional' || nextAuth.authKey !== null || nextAuth.isPending)
                 }
 
                 let unsubSessionSignal: (() => void) | undefined
                 if (sessionSignal && typeof sessionSignal.listen === 'function') {
                     unsubSessionSignal = sessionSignal.listen(handleSessionSignal)
-                } else if (typeof $store.listen === 'function') {
+                } else {
                     let initializedSessionSignal = false
                     $store.listen('$sessionSignal', () => {
                         if (!initializedSessionSignal) {
@@ -370,7 +353,6 @@ export function feedbackQueryClient<
                 }
 
                 const unsubStart = onStart(list, () => {
-                    if (disposed) return
                     syncSessionBoundary()
                     const token = ++mountToken
                     const mountedRevision = revision
@@ -379,23 +361,21 @@ export function feedbackQueryClient<
                         if (disposed || token !== mountToken || list.lc === 0) return
                         mounted = true
                         const unsubSignal = feedbackSignal?.listen(() => {
-                            if (!disposed && list.lc > 0 && (staleUnmountedSession || canFetch())) {
+                            if (staleUnmountedSession || canFetch()) {
                                 void refetch()
                             }
                         })
                         const unsubSession = sessionAtom?.listen(() => {
-                            if (disposed) return
                             const snapshot = readAtomSnapshot(sessionAtom)
                             const nextAuth = parseSessionState(snapshot)
                             const isRefetching = isRecord(snapshot) && snapshot.isRefetching === true
-                            const sessionError = hasSessionError()
                             if (
-                                (staleUnmountedSession && (nextAuth.isPending || isRefetching || sessionError)) ||
+                                (staleUnmountedSession && (nextAuth.isPending || isRefetching || hasSessionError())) ||
                                 (isRefetching && nextAuth.authKey === lastAuth.authKey)
                             ) {
                                 return
                             }
-                            if (!sessionError) staleUnmountedSession = false
+                            staleUnmountedSession = false
                             if (syncSessionBoundary(nextAuth) && canFetch()) {
                                 void refetch()
                             }
@@ -421,54 +401,56 @@ export function feedbackQueryClient<
                     cleanupListeners?.()
                 })
 
+                const navigate = async (allowed: boolean, update: () => void): Promise<void> => {
+                    if (disposed || !allowed) return
+                    update()
+                    epoch++
+                    await refetch()
+                }
+
                 return {
                     list,
                     get hasPrev() {
                         return cursorHistory.length > 0
                     },
                     refetch,
-                    async setQuery(next) {
-                        if (disposed) return
-                        epoch++
-                        cursorHistory = []
-                        currentQuery = {
-                            ...currentQuery,
-                            ...next,
-                            cursor: Object.hasOwn(next, 'cursor') ? next.cursor : undefined,
-                        }
-                        await refetch()
+                    setQuery(next) {
+                        return navigate(true, () => {
+                            cursorHistory = []
+                            currentQuery = {
+                                ...currentQuery,
+                                ...next,
+                                cursor: Object.hasOwn(next, 'cursor') ? next.cursor : undefined,
+                            }
+                        })
                     },
-                    async nextPage() {
-                        if (disposed) return
+                    nextPage() {
                         const currentData = currentState.data
-                        if (!currentData?.hasMore || !currentData.nextCursor) return
-                        epoch++
-                        cursorHistory.push(currentQuery.cursor)
-                        currentQuery = {
-                            ...currentQuery,
-                            cursor: currentData.nextCursor,
-                        }
-                        await refetch()
+                        return navigate(Boolean(currentData?.hasMore && currentData.nextCursor), () => {
+                            cursorHistory.push(currentQuery.cursor)
+                            currentQuery = {
+                                ...currentQuery,
+                                cursor: currentData!.nextCursor ?? undefined,
+                            }
+                        })
                     },
-                    async prevPage() {
-                        if (disposed || cursorHistory.length === 0) return
-                        epoch++
-                        const prevCursor = cursorHistory.pop()
-                        currentQuery = {
-                            ...currentQuery,
-                            cursor: prevCursor,
-                        }
-                        await refetch()
+                    prevPage() {
+                        return navigate(cursorHistory.length > 0, () => {
+                            const prevCursor = cursorHistory.pop()
+                            currentQuery = {
+                                ...currentQuery,
+                                cursor: prevCursor,
+                            }
+                        })
                     },
-                    async resetPage() {
-                        if (disposed) return
-                        epoch++
-                        cursorHistory = []
-                        currentQuery = {
-                            ...currentQuery,
-                            cursor: undefined,
-                        }
-                        await refetch()
+                    resetPage() {
+                        return navigate(true, () => {
+                            cursorHistory = []
+                            currentQuery = {
+                                ...currentQuery,
+                                cursor: undefined,
+                            }
+                        })
                     },
                     dispose() {
                         if (disposed) return
@@ -476,13 +458,13 @@ export function feedbackQueryClient<
                         mountToken++
                         epoch++
                         cursorHistory = []
-                        activeController?.abort()
-                        activeController = null
                         unsubStart()
                         unsubStop()
                         unsubSessionSignal?.()
                         unsubSessionSet?.()
                         cleanupListeners?.()
+                        activeController?.abort()
+                        activeController = null
                         setState({
                             ...currentState,
                             isPending: false,
