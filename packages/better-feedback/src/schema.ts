@@ -96,9 +96,10 @@ export function modelFields(definition: FeedbackModels[string]): FeedbackFields 
 const operations: readonly FeedbackOperation[] = ['create', 'read', 'update', 'transition', 'delete', 'list']
 
 function isStandardSchema(value: unknown): value is StandardSchemaV1 {
-    if ((typeof value !== 'object' && typeof value !== 'function') || value === null || !('~standard' in value))
-        return false
-    const standard: unknown = value['~standard']
+    const standard: unknown =
+        (typeof value === 'object' || typeof value === 'function') && value !== null && '~standard' in value
+            ? value['~standard']
+            : undefined
     return (
         typeof standard === 'object' &&
         standard !== null &&
@@ -250,9 +251,9 @@ export function mergeModelDefaults<
         const states =
             model.states !== undefined
                 ? model.states
-                : defaults?.states !== undefined && object(defaults.states)
+                : defaults?.states !== undefined
                   ? { ...defaults.states }
-                  : defaults?.states
+                  : undefined
         const idempotency = model.idempotency !== undefined ? model.idempotency : defaults?.idempotency
         const rateLimitScope = model.rateLimitScope !== undefined ? model.rateLimitScope : defaults?.rateLimitScope
         let schema = model.schema
@@ -349,7 +350,6 @@ export function buildSchema(models: FeedbackModels) {
             toKebabCase(camel) !== namespace
         )
             throw new Error(`Unsafe feedback model: ${model}`)
-        namespaces.add(namespace)
         if (!definition.states || !object(definition.states))
             throw new Error(`Feedback ${model} requires at least one state`)
         const states = Object.entries(definition.states)
@@ -458,95 +458,63 @@ export function object(value: unknown): value is Record<string, unknown> {
 const maxJsonDepth = 20
 const maxJsonNodes = 10_000
 const forbiddenJsonKeys = new Set(['__proto__', 'prototype', 'constructor'])
-function normalizeJsonValue(
-    value: unknown,
-    seen = new Set<object>(),
-    depth = 0,
-    budget = { count: 0 },
-): { ok: true; value: unknown } | { ok: false } {
-    if (depth > maxJsonDepth || ++budget.count > maxJsonNodes) return { ok: false }
-    if (value === null || typeof value === 'string' || typeof value === 'boolean') return { ok: true, value }
-    if (typeof value === 'number') return Number.isFinite(value) ? { ok: true, value } : { ok: false }
-    if (typeof value !== 'object' || seen.has(value)) return { ok: false }
+function normalizeJsonValue(value: unknown, seen = new Set<object>(), depth = 0, budget = { count: 0 }): unknown {
+    if (depth > maxJsonDepth || ++budget.count > maxJsonNodes) return undefined
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
+    if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
+    if (typeof value !== 'object' || seen.has(value)) return undefined
     seen.add(value)
     if (Array.isArray(value)) {
-        if (Reflect.ownKeys(value).length !== value.length + 1) {
-            seen.delete(value)
-            return { ok: false }
-        }
+        if (Reflect.ownKeys(value).length !== value.length + 1) return undefined
         const out: unknown[] = []
         for (let index = 0; index < value.length; index++) {
             const descriptor = Object.getOwnPropertyDescriptor(value, String(index))
-            if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) {
-                seen.delete(value)
-                return { ok: false }
-            }
+            if (!descriptor?.enumerable || !('value' in descriptor)) return undefined
             const child = normalizeJsonValue(descriptor.value, seen, depth + 1, budget)
-            if (!child.ok) {
-                seen.delete(value)
-                return { ok: false }
-            }
-            out.push(child.value)
+            if (child === undefined) return undefined
+            out.push(child)
         }
         seen.delete(value)
-        return { ok: true, value: out }
+        return out
     }
     if (object(value)) {
         const out: Record<string, unknown> = {}
         for (const key of Reflect.ownKeys(value)) {
-            if (typeof key !== 'string' || forbiddenJsonKeys.has(key)) {
-                seen.delete(value)
-                return { ok: false }
-            }
+            if (typeof key !== 'string' || forbiddenJsonKeys.has(key)) return undefined
             const descriptor = Object.getOwnPropertyDescriptor(value, key)
-            if (!descriptor || !descriptor.enumerable || !('value' in descriptor)) {
-                seen.delete(value)
-                return { ok: false }
-            }
+            if (!descriptor?.enumerable || !('value' in descriptor)) return undefined
             if (descriptor.value === undefined) {
-                if (++budget.count > maxJsonNodes) {
-                    seen.delete(value)
-                    return { ok: false }
-                }
+                if (++budget.count > maxJsonNodes) return undefined
                 continue
             }
             const child = normalizeJsonValue(descriptor.value, seen, depth + 1, budget)
-            if (!child.ok) {
-                seen.delete(value)
-                return { ok: false }
-            }
-            out[key] = child.value
+            if (child === undefined) return undefined
+            out[key] = child
         }
         seen.delete(value)
-        return { ok: true, value: out }
+        return out
     }
-    seen.delete(value)
-    return { ok: false }
+    return undefined
 }
 
-function normalizeTransformInputValue(value: unknown): { ok: true; value: unknown } | { ok: false } {
-    if (value === null || value === undefined) return { ok: true, value }
-    if (typeof value === 'string' || typeof value === 'boolean') return { ok: true, value }
-    if (typeof value === 'number') return Number.isFinite(value) ? { ok: true, value } : { ok: false }
-    if (value instanceof Date) return Number.isFinite(value.getTime()) ? { ok: true, value } : { ok: false }
-    if (Array.isArray(value) || object(value)) return normalizeJsonValue(value)
-    return { ok: false }
+function normalizeTransformInputValue(value: unknown): unknown {
+    if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : undefined
+    return normalizeJsonValue(value)
 }
 
 export function normalizeFieldValue(field: DBFieldAttribute, value: unknown): unknown {
     let next = field.type === 'date' && typeof value === 'string' ? new Date(value) : value
-    if (field.transform?.input) {
-        if (next === null || next === undefined) return next
+    if (field.transform?.input && next !== undefined) {
         const result = normalizeTransformInputValue(next)
-        if (!result.ok) fail('FIELDS', 'Feedback value is incompatible with its native storage type')
-        return result.value
+        if (result === undefined) fail('FIELDS', 'Feedback value is incompatible with its native storage type')
+        return result
     }
     if (field.type === 'json' && next !== null && next !== undefined) {
         if (!Array.isArray(next) && !object(next))
             fail('FIELDS', 'Feedback value is incompatible with its native storage type')
         const result = normalizeJsonValue(next)
-        if (!result.ok) fail('FIELDS', 'Feedback value is incompatible with its native storage type')
-        next = result.value
+        if (result === undefined) fail('FIELDS', 'Feedback value is incompatible with its native storage type')
+        next = result
     }
     return next
 }
@@ -571,7 +539,7 @@ export function storageValue(field: DBFieldAttribute, value: unknown): boolean {
                 Array.from(value).every((item) => typeof item === 'number' && Number.isFinite(item))
             )
         case 'json':
-            return (Array.isArray(value) || object(value)) && normalizeJsonValue(value).ok
+            return (Array.isArray(value) || object(value)) && normalizeJsonValue(value) !== undefined
         default:
             return false
     }
@@ -579,7 +547,7 @@ export function storageValue(field: DBFieldAttribute, value: unknown): boolean {
 
 export function validPreparedValue(field: DBFieldAttribute, value: unknown): boolean {
     if (value === undefined || value === null) return field.required === false
-    if (field.transform?.input) return normalizeTransformInputValue(value).ok
+    if (field.transform?.input) return normalizeTransformInputValue(value) !== undefined
     return storageValue(field, value)
 }
 
