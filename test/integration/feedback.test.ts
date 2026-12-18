@@ -1876,3 +1876,127 @@ it('returns 500 FEEDBACK_OUTPUT when present() output validation fails and enfor
     )
     expect(evilPost.status).toBe(403)
 })
+
+it('accepts narrowed transform.input types without validator.input and requires fields with defaultValue: undefined', async () => {
+    const app = await setup({
+        models: {
+            metric: {
+                idempotency: false,
+                states: { open: { default: true } },
+                fields: {
+                    code: {
+                        type: 'string',
+                        transform: {
+                            input: (value: number) => String(value),
+                            output: (value: string) => Number(value),
+                        },
+                    },
+                    requiredWithUndefDefault: {
+                        type: 'string',
+                        defaultValue: undefined,
+                    },
+                },
+                access: {
+                    create: allow,
+                    read: allow,
+                    update: allow,
+                },
+            },
+        },
+    })
+    cleanups.push(app.close)
+
+    const created = await app.auth.api.createFeedback({
+        body: { model: 'metric', data: { code: 404, requiredWithUndefDefault: 'ok' } },
+    })
+    expect(created.record?.code).toBe(404)
+    const rawRow = app.database.prepare('SELECT code FROM feedback_metric WHERE id = ?').get(created.id) as {
+        code: string
+    }
+    expect(rawRow.code).toBe('404')
+
+    const updated = await app.auth.api.updateFeedback({
+        body: { model: 'metric', id: created.id, revision: 0, data: { code: 500 } },
+    })
+    expect(updated.record?.code).toBe(500)
+
+    await expect(
+        app.auth.api.createFeedback({
+            body: { model: 'metric', data: { code: 1 } } as never,
+        }),
+    ).rejects.toMatchObject({ body: { code: 'FEEDBACK_FIELDS' } })
+})
+
+it('enforces payload hygiene on transform.input fields and supports numeric epoch transforms on date fields', async () => {
+    const app = await setup({
+        models: {
+            custom: {
+                idempotency: false,
+                states: { open: { default: true } },
+                fields: {
+                    payload: {
+                        type: 'string',
+                        transform: {
+                            input: (value: { tag: string }) => JSON.stringify(value),
+                            output: (value: string) => JSON.parse(value) as { tag: string },
+                        },
+                    },
+                    epochDate: {
+                        type: 'date',
+                        required: false,
+                        transform: {
+                            input: (value: number | undefined) => (value === undefined ? undefined : new Date(value)),
+                        },
+                    },
+                },
+                access: {
+                    create: allow,
+                    read: allow,
+                },
+            },
+        },
+    })
+    cleanups.push(app.close)
+
+    const targetMs = Date.UTC(2026, 0, 2, 0, 0, 0)
+    const created = await app.auth.api.createFeedback({
+        body: { model: 'custom', data: { payload: { tag: 'ok' }, epochDate: targetMs } },
+    })
+    expect(created.record?.payload).toEqual({ tag: 'ok' })
+    expect(created.record?.epochDate).toEqual(new Date(targetMs))
+
+    // Invalid date string on a date field with transform.input is rejected cleanly before adapter coercion.
+    await expect(
+        app.auth.api.createFeedback({
+            body: { model: 'custom', data: { payload: { tag: 'ok' }, epochDate: 'not-a-date' } } as never,
+        }),
+    ).rejects.toMatchObject({ body: { code: 'FEEDBACK_FIELDS' } })
+
+    // Required transform.input rejects null/undefined, non-finite numbers, invalid Dates, forbidden keys, sparse arrays, non-plain objects, and deep objects.
+    const protoPayload = JSON.parse('{"__proto__":{"polluted":true}}') as unknown
+    const ctorPayload = { constructor: 'bad' } as unknown
+    const sparseArray = Array<number>(3)
+    sparseArray[0] = 1
+    sparseArray[2] = 3
+    let deep: Record<string, unknown> = { leaf: 1 }
+    for (let i = 0; i < 25; i++) deep = { nested: deep }
+
+    for (const invalid of [
+        null,
+        undefined,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        new Date('invalid'),
+        protoPayload,
+        ctorPayload,
+        sparseArray,
+        new Map(),
+        deep,
+    ]) {
+        await expect(
+            app.auth.api.createFeedback({
+                body: { model: 'custom', data: { payload: invalid } } as never,
+            }),
+        ).rejects.toMatchObject({ body: { code: 'FEEDBACK_FIELDS' } })
+    }
+})

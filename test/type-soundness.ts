@@ -937,3 +937,189 @@ ticketWorkflow({
         open: ['nonexistent'],
     },
 })
+
+// Narrowed transform.input inference, optional transform fields, and explicit defaultValue: undefined handling.
+const transformInferenceAuth = betterAuth({
+    plugins: [
+        feedback({
+            models: {
+                metric: {
+                    idempotency: false,
+                    states: { open: { default: true } },
+                    fields: {
+                        narrowInputOnly: {
+                            type: 'string',
+                            transform: {
+                                input: (value: number) => String(value),
+                            },
+                        },
+                        optionalTransformed: {
+                            type: 'string',
+                            required: false,
+                            transform: {
+                                input: (value: { code: number }) => String(value.code),
+                                output: (value: string) => Number(value),
+                            },
+                        },
+                        undefinedDefault: {
+                            type: 'string',
+                            defaultValue: undefined,
+                        },
+                        definedDefault: {
+                            type: 'string',
+                            defaultValue: 'preset',
+                        },
+                    },
+                    hooks: {
+                        create: {
+                            before: ({ changes }) => {
+                                assertType<Equal<typeof changes.narrowInputOnly, number>>()
+                                assertType<Equal<typeof changes.definedDefault, string>>()
+                            },
+                        },
+                    },
+                },
+            },
+        }),
+    ],
+})
+const transformInferenceClient = createAuthClient({ plugins: [feedbackClient<typeof transformInferenceAuth>()] })
+async function checkTransformInference() {
+    const res = await transformInferenceClient.feedback.metric.create({
+        data: {
+            narrowInputOnly: 42,
+            optionalTransformed: { code: 7 },
+            undefinedDefault: 'required',
+        },
+    })
+    if (res.data && !res.data.replayed && res.data.record) {
+        assertType<Equal<typeof res.data.record.narrowInputOnly, string>>()
+        assertType<Equal<typeof res.data.record.optionalTransformed, number | null | undefined>>()
+    }
+    await transformInferenceClient.feedback.metric.create({
+        data: {
+            // @ts-expect-error narrowed transform.input rejects string where number is expected
+            narrowInputOnly: 'wrong',
+            undefinedDefault: 'ok',
+        },
+    })
+    await transformInferenceClient.feedback.metric.create({
+        // @ts-expect-error defaultValue: undefined does not make a required field optional
+        data: {
+            narrowInputOnly: 1,
+        },
+    })
+}
+void checkTransformInference
+
+// FeedbackField stays assignable to Better Auth's DBFieldAttribute, and wide/unannotated transform.input falls back to NativeValue while staying required.
+const feedbackFieldAsDbAttr = (field: import('../packages/better-feedback/src/index').FeedbackField) => {
+    const dbAttr: import('@better-auth/core/db').DBFieldAttribute = field
+    return dbAttr
+}
+void feedbackFieldAsDbAttr
+
+const wideTransformAuth = betterAuth({
+    plugins: [
+        feedback({
+            models: {
+                wide: {
+                    idempotency: false,
+                    states: { open: { default: true } },
+                    fields: {
+                        unknownParam: {
+                            type: 'number',
+                            transform: { input: (value: unknown) => Number(value) },
+                        },
+                        primitiveParam: {
+                            type: 'boolean',
+                            transform: {
+                                input: (value: import('@better-auth/core/db').DBPrimitive) => Boolean(value),
+                            },
+                        },
+                        zeroArg: {
+                            type: 'string',
+                            transform: { input: () => 'constant' },
+                        },
+                        validatedDateTransform: {
+                            type: 'date',
+                            validate: z.iso.datetime(),
+                            transform: { input: (value: Date) => value },
+                        },
+                    },
+                    hooks: {
+                        create: {
+                            before: ({ changes }) => {
+                                assertType<Equal<typeof changes.unknownParam, number>>()
+                                assertType<Equal<typeof changes.primitiveParam, boolean>>()
+                                assertType<Equal<typeof changes.zeroArg, string>>()
+                                assertType<Equal<typeof changes.validatedDateTransform, Date>>()
+                            },
+                        },
+                    },
+                },
+            },
+        }),
+    ],
+})
+const unannotatedTransformAuth = betterAuth({
+    plugins: [
+        feedback({
+            models: {
+                unannotated: {
+                    idempotency: false,
+                    states: { open: { default: true } },
+                    fields: {
+                        text: {
+                            type: 'string',
+                            transform: { input: (value) => (typeof value === 'string' ? value.trim() : '') },
+                        },
+                    },
+                },
+            },
+        }),
+    ],
+})
+const wideTransformClient = createAuthClient({ plugins: [feedbackClient<typeof wideTransformAuth>()] })
+const unannotatedTransformClient = createAuthClient({ plugins: [feedbackClient<typeof unannotatedTransformAuth>()] })
+async function checkWideTransformFallback() {
+    await wideTransformClient.feedback.wide.create({
+        data: {
+            unknownParam: 1,
+            primitiveParam: true,
+            zeroArg: 'ok',
+            validatedDateTransform: '20260102',
+        },
+    })
+    await wideTransformClient.feedback.wide.create({
+        // @ts-expect-error unknown transform.input must remain required (not become optional via unknown)
+        data: {
+            primitiveParam: true,
+            zeroArg: 'ok',
+            validatedDateTransform: '20260102',
+        },
+    })
+    await wideTransformClient.feedback.wide.create({
+        data: {
+            // @ts-expect-error unknown transform.input falls back to native number, rejecting string
+            unknownParam: 'not-a-number',
+            primitiveParam: true,
+            zeroArg: 'ok',
+            validatedDateTransform: '20260102',
+        },
+    })
+    await unannotatedTransformClient.feedback.unannotated.create({
+        data: { text: 'hello' },
+    })
+    await unannotatedTransformClient.feedback.unannotated.create({
+        // @ts-expect-error unannotated transform.input must remain required
+        data: {},
+    })
+    await unannotatedTransformClient.feedback.unannotated.create({
+        data: {
+            // @ts-expect-error unannotated transform.input falls back to native string, rejecting number
+            text: 123,
+        },
+    })
+}
+void checkWideTransformFallback

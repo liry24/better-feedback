@@ -16,6 +16,7 @@ import {
     scalarTypes,
     storageValue,
     tableName,
+    validPreparedValue,
     validateOmittedFields,
 } from './schema'
 import { lookupSubmission, resolveAnonymousScope, submissionToken, validateIdempotencyKey } from './submission'
@@ -418,7 +419,7 @@ export function createService<M extends FeedbackModels>(options: FeedbackOptions
                 }),
             )
             resolved = normalizeFieldValue(field, resolved)
-            if (!storageValue(field, resolved))
+            if (!validPreparedValue(field, resolved))
                 fail('FIELDS', 'Feedback value is incompatible with its native storage type')
             if (resolved !== undefined) data[key] = resolved
         }
