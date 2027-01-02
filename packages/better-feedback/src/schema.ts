@@ -524,9 +524,24 @@ function normalizeJsonValue(
     return { ok: false }
 }
 
+function normalizeTransformInputValue(value: unknown): { ok: true; value: unknown } | { ok: false } {
+    if (value === null || value === undefined) return { ok: true, value }
+    if (typeof value === 'string' || typeof value === 'boolean') return { ok: true, value }
+    if (typeof value === 'number') return Number.isFinite(value) ? { ok: true, value } : { ok: false }
+    if (value instanceof Date) return Number.isFinite(value.getTime()) ? { ok: true, value } : { ok: false }
+    if (Array.isArray(value) || object(value)) return normalizeJsonValue(value)
+    return { ok: false }
+}
+
 export function normalizeFieldValue(field: DBFieldAttribute, value: unknown): unknown {
     let next = field.type === 'date' && typeof value === 'string' ? new Date(value) : value
-    if (field.type === 'json' && next !== null && next !== undefined && !field.transform?.input) {
+    if (field.transform?.input) {
+        if (next === null || next === undefined) return next
+        const result = normalizeTransformInputValue(next)
+        if (!result.ok) fail('FIELDS', 'Feedback value is incompatible with its native storage type')
+        return result.value
+    }
+    if (field.type === 'json' && next !== null && next !== undefined) {
         if (!Array.isArray(next) && !object(next))
             fail('FIELDS', 'Feedback value is incompatible with its native storage type')
         const result = normalizeJsonValue(next)
@@ -562,6 +577,12 @@ export function storageValue(field: DBFieldAttribute, value: unknown): boolean {
     }
 }
 
+export function validPreparedValue(field: DBFieldAttribute, value: unknown): boolean {
+    if (value === undefined || value === null) return field.required === false
+    if (field.transform?.input) return normalizeTransformInputValue(value).ok
+    return storageValue(field, value)
+}
+
 export function checkSize(value: unknown, maxBytes: number) {
     try {
         if (new TextEncoder().encode(JSON.stringify(value)).length <= maxBytes) return
@@ -587,7 +608,8 @@ export async function validateOmittedFields(fields: FeedbackFields, keys: readon
             }
         }
         value = normalizeFieldValue(field, value)
-        if (!storageValue(field, value)) fail('FIELDS', 'Feedback value is incompatible with its native storage type')
+        if (!validPreparedValue(field, value))
+            fail('FIELDS', 'Feedback value is incompatible with its native storage type')
     }
 }
 
@@ -649,7 +671,7 @@ export async function prepare(
             }
         }
         value = normalizeFieldValue(field, value)
-        if (!storageValue(field, value) || (generated && value === undefined))
+        if (!validPreparedValue(field, value) || (generated && value === undefined))
             fail('FIELDS', 'Feedback value is incompatible with its native storage type')
         if (value !== undefined) result[key] = value
     }
