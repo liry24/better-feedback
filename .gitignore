@@ -2,6 +2,7 @@ node_modules/
 dist/
 *.tgz
 .contract-*/
+.oracle-gaps-*/
 coverage/
 test/generated/
 packages/better-feedback/README.md
